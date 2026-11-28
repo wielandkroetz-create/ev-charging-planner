@@ -1,213 +1,809 @@
 <div class="container">
 
-  <header>
-    <h1>EV Charging Planner</h1>
+  <header class="app-header">
 
-    <p class="subtitle">
-      Smart charging based on dynamic electricity prices
-    </p>
+    <div>
+
+      <h1>EV Charging Planner</h1>
+
+      <p class="subtitle">
+        Intelligente Ladeplanung mit echten Day-Ahead-Strompreisen
+      </p>
+
+    </div>
+
+    <div
+      class="backend-status"
+      [class.status-ready]="backendStatus === 'ready'"
+      [class.status-busy]="isBusy"
+      [class.status-error]="backendStatus === 'unavailable'"
+      role="status"
+      aria-live="polite">
+
+      <span
+        class="status-indicator"
+        aria-hidden="true">
+      </span>
+
+      <span>
+        {{ statusMessage }}
+      </span>
+
+    </div>
+
   </header>
+
+
+  @if (errorMessage) {
+
+    <section
+      class="message-box error-message"
+      role="alert">
+
+      <strong>Hinweis</strong>
+
+      <p>
+        {{ errorMessage }}
+      </p>
+
+      @if (backendStatus === 'unavailable') {
+
+        <button
+          type="button"
+          class="secondary-button"
+          (click)="loadPrices()"
+          [disabled]="isBusy">
+
+          Erneut versuchen
+
+        </button>
+
+      }
+
+    </section>
+
+  }
+
+
+  @if (dataMessage) {
+
+    <section
+      class="message-box information-message"
+      aria-live="polite">
+
+      {{ dataMessage }}
+
+    </section>
+
+  }
+
 
   <section class="card">
 
-    <h2>Day-Ahead Charging Optimization</h2>
+    <div class="section-header">
+
+      <div>
+
+        <h2>Ladeoptimierung</h2>
+
+        <p class="section-description">
+          Ladebedarf, Ladeleistung und gewünschte Abfahrtszeit
+          festlegen.
+        </p>
+
+      </div>
+
+    </div>
+
 
     <div class="form-grid">
 
       <div class="field">
-        <label>Energy to charge (kWh)</label>
-        <input
-          type="number"
-          [(ngModel)]="energyKwh">
+
+        <label for="energyKwh">
+          Zu ladende Energie
+        </label>
+
+        <div class="input-with-unit">
+
+          <input
+            id="energyKwh"
+            name="energyKwh"
+            type="number"
+            min="0.1"
+            max="200"
+            step="0.1"
+            inputmode="decimal"
+            [(ngModel)]="energyKwh"
+            [disabled]="isBusy">
+
+          <span class="input-unit">
+            kWh
+          </span>
+
+        </div>
+
       </div>
 
-      <div class="field">
-        <label>Charging Power</label>
 
-        <select [(ngModel)]="chargingPowerKw">
-          <option [ngValue]="2.3">2.3 kW (Schuko)</option>
-          <option [ngValue]="3.7">3.7 kW</option>
-          <option [ngValue]="7.4">7.4 kW</option>
-          <option [ngValue]="11">11 kW Wallbox</option>
-          <option [ngValue]="22">22 kW Wallbox</option>
+      <div class="field">
+
+        <label for="chargingPowerKw">
+          Ladeleistung
+        </label>
+
+        <select
+          id="chargingPowerKw"
+          name="chargingPowerKw"
+          [(ngModel)]="chargingPowerKw"
+          [disabled]="isBusy">
+
+          <option [ngValue]="2.3">
+            2,3 kW · Schuko
+          </option>
+
+          <option [ngValue]="3.7">
+            3,7 kW
+          </option>
+
+          <option [ngValue]="7.4">
+            7,4 kW
+          </option>
+
+          <option [ngValue]="11">
+            11 kW · Wallbox
+          </option>
+
+          <option [ngValue]="22">
+            22 kW · Wallbox
+          </option>
+
         </select>
+
       </div>
 
+
       <div class="field">
-        <label>Departure Time</label>
+
+        <label for="departureTime">
+          Fahrzeug benötigt um
+        </label>
 
         <input
+          id="departureTime"
+          name="departureTime"
           type="time"
           step="900"
-          [(ngModel)]="departureTime">
+          [(ngModel)]="departureTime"
+          [disabled]="isBusy">
+
+        <small class="field-hint">
+          Eingabe im 15-Minuten-Raster
+        </small>
+
       </div>
 
-      <div class="field">
-        <label>Maximum Charging Interruptions</label>
 
-        <select [(ngModel)]="maxInterruptions">
-          <option [ngValue]="0">0</option>
-          <option [ngValue]="1">1</option>
-          <option [ngValue]="2">2</option>
-          <option [ngValue]="3">3</option>
-          <option [ngValue]="4">4</option>
-          <option [ngValue]="5">5</option>
+      <div class="field">
+
+        <label for="maxInterruptions">
+          Maximale Ladeunterbrechungen
+        </label>
+
+        <select
+          id="maxInterruptions"
+          name="maxInterruptions"
+          [(ngModel)]="maxInterruptions"
+          [disabled]="isBusy">
+
+          <option [ngValue]="0">
+            0 · ein Ladeblock
+          </option>
+
+          <option [ngValue]="1">
+            1 · maximal zwei Ladeblöcke
+          </option>
+
+          <option [ngValue]="2">
+            2 · maximal drei Ladeblöcke
+          </option>
+
+          <option [ngValue]="3">
+            3 · maximal vier Ladeblöcke
+          </option>
+
+          <option [ngValue]="4">
+            4 · maximal fünf Ladeblöcke
+          </option>
+
+          <option [ngValue]="5">
+            5 · maximal sechs Ladeblöcke
+          </option>
+
         </select>
+
       </div>
 
-      <div class="field">
-        <label>Supplier Surcharge (ct/kWh)</label>
 
-        <input
-          type="number"
-          step="0.1"
-          [(ngModel)]="providerMarkupCt">
+      <div class="field">
+
+        <label for="providerMarkupCt">
+          Anbieteraufschlag
+        </label>
+
+        <div class="input-with-unit">
+
+          <input
+            id="providerMarkupCt"
+            name="providerMarkupCt"
+            type="number"
+            min="0"
+            max="100"
+            step="0.1"
+            inputmode="decimal"
+            [(ngModel)]="providerMarkupCt"
+            [disabled]="isBusy">
+
+          <span class="input-unit">
+            ct/kWh
+          </span>
+
+        </div>
+
       </div>
 
-      <div class="field">
-        <label>Optimization Method</label>
 
-        <select [(ngModel)]="optimizationMethod">
+      <div class="field">
+
+        <label for="optimizationMethod">
+          Optimierungsmethode
+        </label>
+
+        <select
+          id="optimizationMethod"
+          name="optimizationMethod"
+          [(ngModel)]="optimizationMethod"
+          [disabled]="isBusy">
 
           <option value="lowest-cost">
-            Lowest Cost
+            Niedrigste Kosten
           </option>
 
           <option value="balanced">
-            Balanced
+            Ausgewogen
           </option>
 
           <option value="early-finish">
-            Early Finish
+            Möglichst früh fertig
           </option>
 
         </select>
+
       </div>
 
-      <div class="field full-width">
 
-        <button (click)="optimize()">
-          Optimize Charging Schedule
+      <div class="field full-width action-area">
+
+        <button
+          type="button"
+          class="primary-button"
+          (click)="optimize()"
+          [disabled]="isBusy || !backendReady">
+
+          @if (isOptimizing) {
+
+            <span
+              class="button-spinner"
+              aria-hidden="true">
+            </span>
+
+          }
+
+          {{ optimizeButtonText }}
+
         </button>
 
+        @if (!backendReady) {
+
+          <small class="action-hint">
+            Die Optimierung wird verfügbar, sobald das Backend
+            bereit ist.
+          </small>
+
+        }
+
       </div>
 
     </div>
 
   </section>
 
-  <section class="card">
 
-    <h2>96 Quarter-Hour Day-Ahead Price Forecast</h2>
+  <section class="card chart-card">
 
-    <p>
-      Loaded prices:
-      <strong>{{ prices.length }}</strong>
-    </p>
+    <div class="section-header">
 
-    <div style="height:420px;width:100%;">
+      <div>
 
-      <canvas
-        baseChart
-        [data]="chartData"
-        [options]="chartOptions"
-        [type]="'line'">
-      </canvas>
+        <h2>Day-Ahead-Preise</h2>
 
-    </div>
+        <p class="section-description">
 
-    <div class="selected-slots">
+          @if (deliveryDate) {
 
-      @for (price of prices; track price.slot) {
+            Preiskurve für
+            <strong>{{ deliveryDate }}</strong>
 
-        <div
-          class="slot"
-          [class.selected]="selectedSlots.includes(price.slot)">
-        </div>
+          } @else {
 
-      }
+            Preiskurve für den nächsten verfügbaren Liefertag
 
-    </div>
+          }
 
-    <div class="legend">
+        </p>
 
-      <div class="legend-item">
-        <div class="legend-color normal"></div>
-        <span>Price Timeline</span>
       </div>
 
-      <div class="legend-item">
-        <div class="legend-color charging"></div>
-        <span>Selected Charging Window</span>
+      <button
+        type="button"
+        class="secondary-button"
+        (click)="loadPrices(true)"
+        [disabled]="isBusy">
+
+        Preise aktualisieren
+
+      </button>
+
+    </div>
+
+
+    <div class="data-summary">
+
+      <div class="data-chip">
+
+        <span class="data-chip-label">
+          Gebotszone
+        </span>
+
+        <strong>
+          {{ biddingZone }}
+        </strong>
+
+      </div>
+
+
+      <div class="data-chip">
+
+        <span class="data-chip-label">
+          Datenstatus
+        </span>
+
+        <strong
+          [class.live-data]="dataStatus === 'live'"
+          [class.cached-data]="dataStatus !== 'live'">
+
+          {{ dataStatusLabel || 'Wird geladen' }}
+
+        </strong>
+
+      </div>
+
+
+      <div class="data-chip">
+
+        <span class="data-chip-label">
+          Werte
+        </span>
+
+        <strong>
+          {{ prices.length }}
+        </strong>
+
+      </div>
+
+
+      <div class="data-chip">
+
+        <span class="data-chip-label">
+          Auflösung
+        </span>
+
+        <strong>
+          15 Minuten
+        </strong>
+
       </div>
 
     </div>
+
+
+    @if (prices.length > 0) {
+
+      <div
+        class="chart-container"
+        role="img"
+        aria-label="Diagramm der Day-Ahead-Strompreise und ausgewählten Ladezeiten">
+
+        <canvas
+          baseChart
+          [data]="chartData"
+          [options]="chartOptions"
+          [type]="'line'">
+        </canvas>
+
+      </div>
+
+    } @else {
+
+      <div class="chart-placeholder">
+
+        @if (isLoadingPrices) {
+
+          <span
+            class="loading-spinner"
+            aria-hidden="true">
+          </span>
+
+          <p>
+            Day-Ahead-Preise werden geladen …
+          </p>
+
+        } @else {
+
+          <p>
+            Derzeit sind keine Preisdaten verfügbar.
+          </p>
+
+        }
+
+      </div>
+
+    }
+
+
+    <div class="chart-legend-explanation">
+
+      <span class="legend-explanation-item">
+
+        <span class="legend-line price-line"></span>
+
+        Day-Ahead-Preis
+
+      </span>
+
+      <span class="legend-explanation-item">
+
+        <span class="legend-line charging-line"></span>
+
+        Ausgewählte Ladezeit
+
+      </span>
+
+    </div>
+
+
+    @if (sourceInformation) {
+
+      <aside class="data-license">
+
+        <h3>Datenquelle und Lizenz</h3>
+
+        <dl class="license-grid">
+
+          <div>
+
+            <dt>Datenbereitstellung</dt>
+
+            <dd>
+              {{ sourceInformation.provider }}
+              ·
+              {{ sourceInformation.organization }}
+            </dd>
+
+          </div>
+
+
+          <div>
+
+            <dt>Originalquelle</dt>
+
+            <dd>
+              {{ sourceInformation.originalDataSource }}
+            </dd>
+
+          </div>
+
+
+          <div>
+
+            <dt>Lizenz</dt>
+
+            <dd>
+
+              <a
+                [href]="sourceInformation.licenseUrl"
+                target="_blank"
+                rel="noopener noreferrer">
+
+                {{ sourceInformation.license }}
+
+              </a>
+
+            </dd>
+
+          </div>
+
+
+          <div>
+
+            <dt>Gebotszone</dt>
+
+            <dd>
+              {{ biddingZone }}
+            </dd>
+
+          </div>
+
+        </dl>
+
+        <p class="license-note">
+          Die Strompreisdaten werden unverändert für die
+          Ladeoptimierung verwendet. Anbieteraufschläge werden
+          separat hinzugerechnet.
+        </p>
+
+      </aside>
+
+    }
 
   </section>
+
 
   @if (optimizationResult) {
 
-    <section class="card">
+    <section class="card result-card">
 
-      <h2>Optimization Result</h2>
+      <div class="section-header">
+
+        <div>
+
+          <h2>Optimierungsergebnis</h2>
+
+          <p class="section-description">
+            Ladeplan auf Basis der verfügbaren Day-Ahead-Preise
+          </p>
+
+        </div>
+
+
+        <div
+          class="feasibility-badge"
+          [class.feasible]="optimizationResult.chargingFeasible"
+          [class.not-feasible]="!optimizationResult.chargingFeasible">
+
+          @if (optimizationResult.chargingFeasible) {
+
+            Ladeziel erreichbar
+
+          } @else {
+
+            Ladeziel nicht vollständig erreichbar
+
+          }
+
+        </div>
+
+      </div>
+
 
       <div class="result-grid">
 
-        <div>
-          <strong>Estimated Cost</strong>
-          <p>{{ optimizationResult.estimatedCostEuro }} €</p>
-        </div>
+        <article class="result-item highlight-result">
 
-        <div>
-          <strong>Delivered Energy</strong>
-          <p>{{ optimizationResult.deliveredEnergyKwh }} kWh</p>
-        </div>
+          <span class="result-label">
+            Geschätzte Kosten
+          </span>
 
-        <div>
-          <strong>Missing Energy</strong>
-          <p>{{ optimizationResult.missingEnergyKwh }} kWh</p>
-        </div>
+          <strong class="result-value">
+            {{
+              optimizationResult.estimatedCostEuro
+                | number:'1.2-2'
+            }}
+            €
+          </strong>
 
-        <div>
-          <strong>Charging Feasible</strong>
-          <p>
-            {{ optimizationResult.chargingFeasible ? 'Yes' : 'No' }}
-          </p>
-        </div>
+        </article>
 
-        <div>
-          <strong>Start Time</strong>
-          <p>{{ optimizationResult.startTime }}</p>
-        </div>
 
-        <div>
-          <strong>End Time</strong>
-          <p>{{ optimizationResult.endTime }}</p>
-        </div>
+        <article class="result-item">
 
-        <div>
-          <strong>Quarter Hours</strong>
-          <p>{{ optimizationResult.quartersNeeded }}</p>
-        </div>
+          <span class="result-label">
+            Geladene Energie
+          </span>
 
-        <div>
-          <strong>Departure Time</strong>
-          <p>{{ departureTime }}</p>
-        </div>
+          <strong class="result-value">
+            {{
+              optimizationResult.deliveredEnergyKwh
+                | number:'1.1-3'
+            }}
+            kWh
+          </strong>
 
-        <div>
-          <strong>Maximum Interruptions</strong>
-          <p>{{ maxInterruptions }}</p>
-        </div>
+        </article>
 
-        <div>
-          <strong>Actual Interruptions</strong>
-          <p>{{ optimizationResult.actualInterruptions }}</p>
-        </div>
 
-        <div>
-          <strong>Optimization Method</strong>
-          <p>{{ optimizationMethod }}</p>
+        <article class="result-item">
+
+          <span class="result-label">
+            Fehlende Energie
+          </span>
+
+          <strong
+            class="result-value"
+            [class.warning-value]="optimizationResult.missingEnergyKwh > 0">
+
+            {{
+              optimizationResult.missingEnergyKwh
+                | number:'1.1-3'
+            }}
+            kWh
+
+          </strong>
+
+        </article>
+
+
+        <article class="result-item">
+
+          <span class="result-label">
+            Ladebeginn
+          </span>
+
+          <strong class="result-value">
+            {{ optimizationResult.startTime }}
+          </strong>
+
+        </article>
+
+
+        <article class="result-item">
+
+          <span class="result-label">
+            Tatsächliches Ladeende
+          </span>
+
+          <strong class="result-value">
+            {{ actualChargingEndTime }}
+          </strong>
+
+          <small class="result-detail">
+            Letztes Intervall beginnt um
+            {{ optimizationResult.endTime }}
+          </small>
+
+        </article>
+
+
+        <article class="result-item">
+
+          <span class="result-label">
+            Fahrzeug benötigt um
+          </span>
+
+          <strong class="result-value">
+            {{ optimizationResult.departureTime }}
+          </strong>
+
+        </article>
+
+
+        <article class="result-item">
+
+          <span class="result-label">
+            Viertelstunden
+          </span>
+
+          <strong class="result-value">
+            {{ optimizationResult.quartersSelected }}
+            /
+            {{ optimizationResult.quartersNeeded }}
+          </strong>
+
+        </article>
+
+
+        <article class="result-item">
+
+          <span class="result-label">
+            Ladeblöcke
+          </span>
+
+          <strong class="result-value">
+            {{ chargingBlockCount }}
+          </strong>
+
+        </article>
+
+
+        <article class="result-item">
+
+          <span class="result-label">
+            Ladeunterbrechungen
+          </span>
+
+          <strong class="result-value">
+            {{ optimizationResult.actualInterruptions }}
+            von maximal
+            {{ optimizationResult.maxInterruptions }}
+          </strong>
+
+        </article>
+
+
+        <article class="result-item">
+
+          <span class="result-label">
+            Optimierung
+          </span>
+
+          <strong class="result-value method-value">
+
+            @switch (optimizationResult.optimizationMethod) {
+
+              @case ('lowest-cost') {
+                Niedrigste Kosten
+              }
+
+              @case ('balanced') {
+                Ausgewogen
+              }
+
+              @case ('early-finish') {
+                Möglichst früh fertig
+              }
+
+              @default {
+                {{ optimizationResult.optimizationMethod }}
+              }
+
+            }
+
+          </strong>
+
+        </article>
+
+      </div>
+
+
+      <div class="selected-slots-section">
+
+        <h3>Ausgewählte Ladeintervalle</h3>
+
+        <div class="selected-slot-list">
+
+          @for (
+            slot of optimizationResult.selectedSlots;
+            track slot.slot
+          ) {
+
+            <div class="selected-slot-item">
+
+              <span>
+                {{ slot.time }}
+              </span>
+
+              <strong>
+                {{
+                  slot.priceCt
+                    | number:'1.2-3'
+                }}
+                ct/kWh
+              </strong>
+
+            </div>
+
+          }
+
         </div>
 
       </div>
@@ -215,5 +811,26 @@
     </section>
 
   }
+
+
+  <footer class="app-footer">
+
+    <p>
+      EV Charging Planner · Ladeoptimierung mit
+      Day-Ahead-Strompreisen
+    </p>
+
+    @if (sourceInformation) {
+
+      <p>
+        Strompreisdaten:
+        {{ sourceInformation.provider }}
+        ·
+        {{ sourceInformation.license }}
+      </p>
+
+    }
+
+  </footer>
 
 </div>

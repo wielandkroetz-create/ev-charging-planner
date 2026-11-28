@@ -4,21 +4,21 @@ import asyncio
 from datetime import datetime, timezone
 from math import ceil
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import FastAPI, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from optimizer import (
-    calculate_interruptions,
-    optimize_schedule,
-)
+from optimizer import calculate_interruptions, optimize_schedule
 
 
 ENERGY_CHARTS_BASE_URL = "https://api.energy-charts.info"
-ENERGY_CHARTS_ENDPOINT = "/v2/price_next_day"
+NEXT_DAY_ENDPOINT = "/v2/price_next_day"
+PRICE_ENDPOINT = "/v2/price"
 BIDDING_ZONE = "DE-LU"
+LOCAL_TIMEZONE = ZoneInfo("Europe/Berlin")
 
 CACHE_TTL_SECONDS = 15 * 60
 HTTP_TIMEOUT_SECONDS = 20.0
@@ -34,10 +34,12 @@ FRONTEND_ORIGINS = [
 
 app = FastAPI(
     title="EV Charging Planner API",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "EV charging optimization using DE-LU day-ahead prices "
-        "from Energy-Charts."
+        "from Energy-Charts. Falls die Preise für morgen noch nicht "
+        "verfügbar sind, werden die verbleibenden Preise des aktuellen "
+        "Tages verwendet."
     ),
 )
 
@@ -61,9 +63,15 @@ class OptimizationRequest(BaseModel):
 
 _cache_lock = asyncio.Lock()
 
-_price_cache: dict[str, Any] = {
-    "payload": None,
-    "stored_at": None,
+_price_cache: dict[str, dict[str, Any]] = {
+    "next-day": {
+        "payload": None,
+        "stored_at": None,
+    },
+    "current-day": {
+        "payload": None,
+        "stored_at": None,
+    },
 }
 
 
@@ -77,18 +85,14 @@ async def root() -> dict[str, str]:
 
 @app.get("/health")
 async def health() -> dict[str, str]:
-    """
-    Schlanker Endpunkt für Health Checks und das Aufwecken
-    einer auf null skalierten Azure Container App.
-    """
     return {
         "status": "healthy",
         "service": "EV Charging Planner API",
     }
 
 
-def cache_is_fresh() -> bool:
-    stored_at = _price_cache.get("stored_at")
+def cache_is_fresh(cache_key: str) -> bool:
+    stored_at = _price_cache[cache_key].get("stored_at")
 
     if stored_at is None:
         return False
@@ -101,26 +105,37 @@ def cache_is_fresh() -> bool:
 
 
 def get_cached_payload(
-    cache_status: str,
+    cache_key: str,
+    data_status: str,
+    message: str | None = None,
 ) -> dict[str, Any] | None:
-    payload = _price_cache.get("payload")
+    payload = _price_cache[cache_key].get("payload")
 
     if payload is None:
         return None
 
     result = dict(payload)
-    result["dataStatus"] = cache_status
+    result["dataStatus"] = data_status
+
+    if message:
+        result["message"] = message
 
     return result
+
+
+def save_cache(
+    cache_key: str,
+    payload: dict[str, Any],
+) -> None:
+    _price_cache[cache_key]["payload"] = payload
+    _price_cache[cache_key]["stored_at"] = datetime.now(
+        timezone.utc
+    )
 
 
 def detect_price_series_id(
     api_payload: dict[str, Any],
 ) -> str:
-    """
-    Ermittelt die Preisreihe aus dem selbstbeschreibenden
-    Energy-Charts-v2-Format.
-    """
     descriptors = api_payload.get("series", [])
 
     preferred_ids = {
@@ -138,14 +153,17 @@ def detect_price_series_id(
 
     for descriptor in descriptors:
         series_id = str(descriptor.get("id", ""))
-        unit = str(descriptor.get("unit", api_payload.get("unit", "")))
+        unit = str(
+            descriptor.get(
+                "unit",
+                api_payload.get("unit", ""),
+            )
+        )
 
         if "eur/mwh" in unit.lower():
             return series_id
 
-    data = api_payload.get("data", [])
-
-    for point in data:
+    for point in api_payload.get("data", []):
         values = point.get("values", {})
 
         if isinstance(values, dict):
@@ -183,43 +201,66 @@ def extract_license_info(
 def convert_eur_mwh_to_ct_kwh(
     price_eur_mwh: float,
 ) -> float:
-    # 1 EUR/MWh entspricht 0,1 ct/kWh.
     return round(price_eur_mwh / 10.0, 4)
+
+
+def parse_timestamp(value: str) -> datetime:
+    parsed = datetime.fromisoformat(
+        value.replace("Z", "+00:00")
+    )
+
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=LOCAL_TIMEZONE)
+
+    return parsed.astimezone(LOCAL_TIMEZONE)
 
 
 def transform_energy_charts_response(
     api_payload: dict[str, Any],
+    data_status: str,
+    source_mode: str,
+    only_future_slots: bool = False,
 ) -> dict[str, Any]:
     series_id = detect_price_series_id(api_payload)
-    data_points = api_payload.get("data", [])
-
+    now_local = datetime.now(LOCAL_TIMEZONE)
     prices: list[dict[str, Any]] = []
 
-    for slot_number, point in enumerate(data_points):
+    for point in api_payload.get("data", []):
         values = point.get("values", {})
         raw_price = values.get(series_id)
 
         if raw_price is None:
             continue
 
-        timestamp = (
+        timestamp_value = (
             point.get("timestamp")
             or point.get("time")
             or point.get("datetime")
         )
 
-        if timestamp is None:
+        if timestamp_value is None:
             continue
 
-        parsed_timestamp = datetime.fromisoformat(
-            str(timestamp).replace("Z", "+00:00")
+        parsed_timestamp = parse_timestamp(
+            str(timestamp_value)
+        )
+
+        if only_future_slots:
+            interval_end = parsed_timestamp.timestamp() + (15 * 60)
+
+            if interval_end <= now_local.timestamp():
+                continue
+
+        slot = (
+            parsed_timestamp.hour * 4
+            + parsed_timestamp.minute // 15
         )
 
         prices.append(
             {
-                "slot": slot_number,
+                "slot": slot,
                 "time": parsed_timestamp.strftime("%H:%M"),
-                "timestamp": str(timestamp),
+                "timestamp": parsed_timestamp.isoformat(),
                 "priceEurMwh": round(float(raw_price), 4),
                 "priceCt": convert_eur_mwh_to_ct_kwh(
                     float(raw_price)
@@ -227,28 +268,50 @@ def transform_energy_charts_response(
             }
         )
 
+    prices.sort(key=lambda item: int(item["slot"]))
+
     if not prices:
         raise ValueError(
-            "Energy-Charts returned no usable day-ahead prices."
+            "Energy-Charts returned no usable price slots."
         )
 
     attributes = api_payload.get("attributes", {})
+    delivery_date = attributes.get("delivery_date")
 
-    return {
+    if not delivery_date:
+        delivery_date = prices[0]["timestamp"][:10]
+
+    endpoint = (
+        NEXT_DAY_ENDPOINT
+        if source_mode == "next-day"
+        else PRICE_ENDPOINT
+    )
+
+    result: dict[str, Any] = {
         "generatedAt": api_payload.get("generated_at"),
-        "deliveryDate": attributes.get("delivery_date"),
+        "deliveryDate": delivery_date,
         "availableFrom": api_payload.get("available_from"),
         "availableUntil": api_payload.get("available_until"),
-        "timezone": api_payload.get("timezone", "Europe/Berlin"),
+        "timezone": api_payload.get(
+            "timezone",
+            "Europe/Berlin",
+        ),
         "resolution": api_payload.get("resolution"),
-        "intervalMinutes": api_payload.get("interval_minutes", 15),
-        "unitOriginal": api_payload.get("unit", "EUR/MWh"),
+        "intervalMinutes": api_payload.get(
+            "interval_minutes",
+            15,
+        ),
+        "unitOriginal": api_payload.get(
+            "unit",
+            "EUR/MWh",
+        ),
         "unitDisplay": "ct/kWh",
         "biddingZone": api_payload.get(
             "bidding_zone",
             BIDDING_ZONE,
         ),
-        "dataStatus": "live",
+        "dataStatus": data_status,
+        "sourceMode": source_mode,
         "source": {
             "provider": "Energy-Charts.info",
             "organization": "Fraunhofer ISE",
@@ -260,153 +323,224 @@ def transform_energy_charts_response(
                 "https://creativecommons.org/licenses/by/4.0/"
             ),
             "apiEndpoint": (
-                f"{ENERGY_CHARTS_BASE_URL}"
-                f"{ENERGY_CHARTS_ENDPOINT}"
-                f"?bzn={BIDDING_ZONE}"
+                f"{ENERGY_CHARTS_BASE_URL}{endpoint}"
             ),
         },
         "prices": prices,
     }
 
+    if source_mode == "current-day":
+        result["message"] = (
+            "Die Day-Ahead-Preise für morgen sind noch nicht verfügbar. "
+            "Es werden die verbleibenden Preise des aktuellen Tages verwendet."
+        )
 
-async def fetch_next_day_prices(
-    force_refresh: bool = False,
-) -> dict[str, Any]:
-    if not force_refresh and cache_is_fresh():
-        cached = get_cached_payload("cache-fresh")
+    return result
+
+
+async def request_energy_charts(
+    endpoint: str,
+    params: dict[str, str],
+) -> httpx.Response:
+    url = f"{ENERGY_CHARTS_BASE_URL}{endpoint}"
+
+    async with httpx.AsyncClient(
+        timeout=HTTP_TIMEOUT_SECONDS
+    ) as client:
+        return await client.get(
+            url,
+            params=params,
+            headers={
+                "User-Agent": "EV-Charging-Planner/1.1"
+            },
+        )
+
+
+async def fetch_next_day_curve() -> dict[str, Any]:
+    if cache_is_fresh("next-day"):
+        cached = get_cached_payload(
+            "next-day",
+            "cache-fresh",
+        )
 
         if cached is not None:
             return cached
 
-    async with _cache_lock:
-        if not force_refresh and cache_is_fresh():
-            cached = get_cached_payload("cache-fresh")
+    response = await request_energy_charts(
+        NEXT_DAY_ENDPOINT,
+        {
+            "bzn": BIDDING_ZONE,
+        },
+    )
 
-            if cached is not None:
-                return cached
-
-        url = (
-            f"{ENERGY_CHARTS_BASE_URL}"
-            f"{ENERGY_CHARTS_ENDPOINT}"
+    if response.status_code == 404:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Tomorrow's prices are not yet published.",
         )
 
-        params = {
+    if response.status_code == 429:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "message": "Energy-Charts rate limit reached.",
+                "retryAfterSeconds": response.headers.get(
+                    "Retry-After",
+                    "60",
+                ),
+            },
+            headers={
+                "Retry-After": response.headers.get(
+                    "Retry-After",
+                    "60",
+                )
+            },
+        )
+
+    response.raise_for_status()
+
+    transformed = transform_energy_charts_response(
+        api_payload=response.json(),
+        data_status="live",
+        source_mode="next-day",
+    )
+
+    save_cache("next-day", transformed)
+    return transformed
+
+
+async def fetch_current_day_curve() -> dict[str, Any]:
+    if cache_is_fresh("current-day"):
+        cached = get_cached_payload(
+            "current-day",
+            "today-cache-fresh",
+            (
+                "Die Preise für morgen sind noch nicht verfügbar. "
+                "Es werden die verbleibenden Preise des aktuellen Tages verwendet."
+            ),
+        )
+
+        if cached is not None:
+            return cached
+
+    today = datetime.now(LOCAL_TIMEZONE).date().isoformat()
+
+    response = await request_energy_charts(
+        PRICE_ENDPOINT,
+        {
             "bzn": BIDDING_ZONE,
-        }
+            "start": today,
+            "end": today,
+        },
+    )
+
+    if response.status_code == 429:
+        cached = get_cached_payload(
+            "current-day",
+            "today-cache-stale",
+            (
+                "Die Preisquelle begrenzt momentan die Anzahl der Abfragen. "
+                "Es werden zwischengespeicherte Restpreise des aktuellen Tages verwendet."
+            ),
+        )
+
+        if cached is not None:
+            return cached
+
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "message": "Energy-Charts rate limit reached.",
+                "retryAfterSeconds": response.headers.get(
+                    "Retry-After",
+                    "60",
+                ),
+            },
+            headers={
+                "Retry-After": response.headers.get(
+                    "Retry-After",
+                    "60",
+                )
+            },
+        )
+
+    response.raise_for_status()
+
+    transformed = transform_energy_charts_response(
+        api_payload=response.json(),
+        data_status="today-live",
+        source_mode="current-day",
+        only_future_slots=True,
+    )
+
+    save_cache("current-day", transformed)
+    return transformed
+
+
+async def fetch_planning_prices(
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    async with _cache_lock:
+        if force_refresh:
+            _price_cache["next-day"]["stored_at"] = None
+            _price_cache["current-day"]["stored_at"] = None
 
         try:
-            async with httpx.AsyncClient(
-                timeout=HTTP_TIMEOUT_SECONDS
-            ) as client:
-                response = await client.get(
-                    url,
-                    params=params,
-                    headers={
-                        "User-Agent": (
-                            "EV-Charging-Planner/1.0"
-                        )
-                    },
-                    )
+            return await fetch_next_day_curve()
 
-        except httpx.TimeoutException as exc:
-            cached = get_cached_payload("cache-stale")
+        except HTTPException as exc:
+            if exc.status_code not in {
+                status.HTTP_404_NOT_FOUND,
+                status.HTTP_429_TOO_MANY_REQUESTS,
+            }:
+                raise
 
-            if cached is not None:
-                return cached
+            try:
+                return await fetch_current_day_curve()
 
-            raise HTTPException(
-                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                detail=(
-                    "Energy-Charts did not respond in time."
-                ),
-        ) from exc
-
-        except httpx.HTTPError as exc:
-            cached = get_cached_payload("cache-stale")
-
-            if cached is not None:
-                return cached
-
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=(
-                    "Energy-Charts could not be reached."
-                ),
-            ) from exc
-
-        if response.status_code == 404:
-            cached = get_cached_payload("cache-stale")
-
-            if cached is not None:
-                cached["message"] = (
-                    "Tomorrow's day-ahead prices are not yet "
-                    "published. The last cached curve is shown."
-                )
-                return cached
-
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=(
-                    "Tomorrow's DE-LU day-ahead prices are not "
-                    "yet published."
-                ),
-            )
-
-        if response.status_code == 429:
-            cached = get_cached_payload("cache-stale")
-
-            if cached is not None:
-                cached["message"] = (
-                    "Energy-Charts rate limit reached. "
-                    "Cached prices are shown."
-                )
-                return cached
-
-            retry_after = response.headers.get(
-                "Retry-After",
-                "60",
-            )
-
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "message": (
-                        "Energy-Charts rate limit reached."
+            except HTTPException:
+                cached_next = get_cached_payload(
+                    "next-day",
+                    "cache-stale",
+                    (
+                        "Die Preisquelle ist momentan nicht erreichbar. "
+                        "Es werden zwischengespeicherte Preise verwendet."
                     ),
-                    "retryAfterSeconds": retry_after,
-                },
-                headers={
-                    "Retry-After": retry_after,
-                },
+                )
+
+                if cached_next is not None:
+                    return cached_next
+
+                raise
+
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            cached_next = get_cached_payload(
+                "next-day",
+                "cache-stale",
             )
 
-        response.raise_for_status()
+            if cached_next is not None:
+                return cached_next
 
-        try:
-            transformed = transform_energy_charts_response(
-                response.json()
-            )
+            try:
+                return await fetch_current_day_curve()
+
+            except Exception as fallback_exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=(
+                        "Energy-Charts could not be reached and no cached "
+                        "price curve is available."
+                    ),
+                ) from fallback_exc
 
         except (ValueError, KeyError, TypeError) as exc:
-            cached = get_cached_payload("cache-stale")
-
-            if cached is not None:
-                return cached
-
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=(
-                    "The Energy-Charts response could not be "
-                    "processed."
+                    "The Energy-Charts response could not be processed."
                 ),
             ) from exc
-
-        _price_cache["payload"] = transformed
-        _price_cache["stored_at"] = datetime.now(
-            timezone.utc
-        )
-
-        return transformed
 
 
 @app.get("/api/dayahead")
@@ -414,20 +548,16 @@ async def dayahead(
     response: Response,
     refresh: bool = False,
 ) -> dict[str, Any]:
-    result = await fetch_next_day_prices(
+    result = await fetch_planning_prices(
         force_refresh=refresh
     )
 
-    response.headers["Cache-Control"] = (
-        "public, max-age=300"
-    )
-
+    response.headers["Cache-Control"] = "public, max-age=300"
     return result
 
 
 def departure_slot_from_time(
     departure_time: str,
-    available_slots: int,
 ) -> int:
     try:
         hour_text, minute_text = departure_time.split(":")
@@ -437,9 +567,7 @@ def departure_slot_from_time(
     except (ValueError, AttributeError) as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=(
-                "departureTime must use the format HH:MM."
-            ),
+            detail="departureTime must use the format HH:MM.",
         ) from exc
 
     if (
@@ -454,9 +582,7 @@ def departure_slot_from_time(
             ),
         )
 
-    slot = (hour * 4) + (minute // 15)
-
-    return min(slot, available_slots)
+    return hour * 4 + minute // 15
 
 
 def calculate_energy_and_cost(
@@ -468,7 +594,6 @@ def calculate_energy_and_cost(
     remaining_energy = requested_energy_kwh
     delivered_energy = 0.0
     total_cost = 0.0
-
     maximum_slot_energy = charging_power_kw * 0.25
 
     for slot in selected_slots:
@@ -508,42 +633,34 @@ def calculate_energy_and_cost(
 async def optimize(
     request: OptimizationRequest,
 ) -> dict[str, Any]:
-    market_data = await fetch_next_day_prices()
-
+    market_data = await fetch_planning_prices()
     all_prices = market_data["prices"]
-
     departure_slot = departure_slot_from_time(
-        request.departureTime,
-        len(all_prices),
+        request.departureTime
     )
 
     available_prices = [
         price
         for price in all_prices
-        if price["slot"] < departure_slot
+        if int(price["slot"]) < departure_slot
     ]
 
     if not available_prices:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=(
-                "No charging slots are available before "
-                "the selected departure time."
+                "No charging slots are available before the selected "
+                "departure time."
             ),
         )
 
-    energy_per_full_slot = (
-        request.chargingPowerKw * 0.25
-    )
-
+    energy_per_full_slot = request.chargingPowerKw * 0.25
     quarters_needed = max(
         1,
         ceil(
-            request.energyKwh
-            / energy_per_full_slot
+            request.energyKwh / energy_per_full_slot
         ),
     )
-
     selectable_quarters = min(
         quarters_needed,
         len(available_prices),
@@ -558,15 +675,13 @@ async def optimize(
 
     selected = sorted(
         selected,
-        key=lambda item: item["slot"],
+        key=lambda item: int(item["slot"]),
     )
 
     if not selected:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=(
-                "No feasible charging schedule was found."
-            ),
+            detail="No feasible charging schedule was found.",
         )
 
     actual_interruptions = calculate_interruptions(
@@ -603,15 +718,10 @@ async def optimize(
         "selectedSlots": selected,
         "prices": all_prices,
         "marketData": {
-            "deliveryDate": market_data.get(
-                "deliveryDate"
-            ),
-            "biddingZone": market_data.get(
-                "biddingZone"
-            ),
-            "dataStatus": market_data.get(
-                "dataStatus"
-            ),
+            "deliveryDate": market_data.get("deliveryDate"),
+            "biddingZone": market_data.get("biddingZone"),
+            "dataStatus": market_data.get("dataStatus"),
+            "sourceMode": market_data.get("sourceMode"),
             "source": market_data.get("source"),
         },
     }
